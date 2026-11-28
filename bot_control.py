@@ -63,6 +63,7 @@ log = logging.getLogger("control-bot")
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
+WELCOME_BANNER = BASE_DIR / "assets" / "welcome_banner.png"
 
 DEFAULT_USER_SETTINGS = {
     "api_id": 0,
@@ -74,6 +75,7 @@ DEFAULT_USER_SETTINGS = {
     "status_messages": {
         "online": "Hey! I'm online right now, will reply properly soon.",
         "busy": "I'm busy at the moment, will get back to you later.",
+        "always": "Hey, thanks for the message — I reply to everything automatically!",
     },
     "gc_reply_only_on_mention": True,
     "specific_users": {},
@@ -138,7 +140,16 @@ def user_cfg(owner_id: int) -> dict:
     key = str(owner_id)
     if key not in cfg["users"]:
         cfg["users"][key] = json.loads(json.dumps(DEFAULT_USER_SETTINGS))
-    return cfg["users"][key]
+        return cfg["users"][key]
+    # backfill any fields added in later versions so old saved users don't
+    # crash on a missing key (e.g. the new "always" status message)
+    entry = cfg["users"][key]
+    for k, v in DEFAULT_USER_SETTINGS.items():
+        if k not in entry:
+            entry[k] = json.loads(json.dumps(v))
+    for k, v in DEFAULT_USER_SETTINGS["status_messages"].items():
+        entry["status_messages"].setdefault(k, v)
+    return entry
 
 
 cfg = load_config()
@@ -190,6 +201,11 @@ def is_main_owner(sender_id: int) -> bool:
 
 
 OWNER_SUPPORT_URL = "https://t.me/darkwavenv"
+DIVIDER = "✨━━━━━━━━━━━━━━━✨"
+
+
+def classy_title(text: str) -> str:
+    return f"{DIVIDER}\n👑 **{text.upper()}** 👑\n{DIVIDER}"
 
 
 def welcome_menu(owner_id: int):
@@ -210,19 +226,25 @@ def welcome_menu(owner_id: int):
 
 
 HELP_TEXT = (
-    "**How this works**\n\n"
-    "1. Press **LOGIN** and follow the steps (your own API ID, API HASH, "
+    f"{classy_title('How this works')}\n\n"
+    "**1️⃣ Login**\n"
+    "Press **LOGIN** and follow the steps (your own API ID, API HASH, "
     "phone number, login code, 2FA password if you have one) — this logs "
     "in YOUR account as your own userbot.\n\n"
-    "2. Pick a **Mode**:\n"
-    "   • Only DM — auto-reply only in private chats\n"
-    "   • Only GC — auto-reply only in groups (when mentioned/replied to)\n"
-    "   • Specific user — a chosen person gets your rotation messages in "
-    "BOTH group chats and private DMs, one after another in a loop\n\n"
-    "3. Pick a **Status**: Off / Online / Busy — each with its own message, "
-    "used for the default DM/GC auto-reply (specific-user rotation always "
-    "works regardless of status).\n\n"
-    "Press **STATUS** any time to see your current settings, or "
+    "**2️⃣ Mode**\n"
+    "   💬 Only DM — auto-reply only in private chats\n"
+    "   👥 Only GC — auto-reply only in groups (when mentioned/replied to)\n"
+    "   🎯 Specific user — a chosen person gets your rotation messages in "
+    "BOTH group chats and private DMs, one after another in a loop, and can "
+    "optionally be @tagged in every reply\n\n"
+    "**3️⃣ Status**\n"
+    "   ⭕ Off — auto-reply disabled\n"
+    "   🟢 On — your \"online\" message\n"
+    "   🌙 Busy — your \"busy\" message\n"
+    "   ⚡ Always — replies to EVERY message, every time, even in groups "
+    "without being mentioned\n"
+    "(specific-user rotation always works, regardless of status)\n\n"
+    "✨ Press **STATUS** any time to see your current settings, or "
     "**CONTROL PANEL** to change them."
 )
 
@@ -243,10 +265,13 @@ def main_menu(owner_id: int):
         [Button.inline(mark("Specific user mode", mode == "specific"), b"mode_specific")],
         [
             Button.inline(mark("Off", status == "off"), b"status_off"),
-            Button.inline(mark("Online", status == "online"), b"status_online"),
-            Button.inline(mark("Busy", status == "busy"), b"status_busy"),
+            Button.inline(mark("On", status == "online"), b"status_online"),
         ],
-        [Button.inline("✏️ Edit Online/Busy messages", b"edit_messages")],
+        [
+            Button.inline(mark("Busy", status == "busy"), b"status_busy"),
+            Button.inline(mark("Always", status == "always"), b"status_always"),
+        ],
+        [Button.inline("✏️ Edit On/Busy/Always messages", b"edit_messages")],
         [Button.inline("👤 Manage specific-user rotation", b"manage_specific")],
         [Button.inline("ℹ️ Show current settings", b"show_settings")],
         [Button.inline("🚪 Logout my userbot", b"logout")],
@@ -258,17 +283,46 @@ def settings_text(owner_id: int):
     uc = user_cfg(owner_id)
     su = uc["specific_users"]
     su_lines = "\n".join(
-        f"  • {k}: {len(v.get('messages', []))} messages" for k, v in su.items()
+        f"  • {k}: {len(v.get('messages', []))} messages"
+        + (" 🏷️ tagged" if v.get("tag_user") else "")
+        for k, v in su.items()
     ) or "  (none yet)"
     return (
-        "**Your settings**\n\n"
-        f"Mode: `{uc['mode']}`\n"
-        f"Status: `{uc['status']}`\n"
-        f"Online message: {uc['status_messages'].get('online','')}\n"
-        f"Busy message: {uc['status_messages'].get('busy','')}\n"
-        f"GC reply only on mention: `{uc['gc_reply_only_on_mention']}`\n\n"
-        f"Specific users:\n{su_lines}"
+        f"{classy_title('Your settings')}\n\n"
+        f"🎛️ Mode: `{uc['mode']}`\n"
+        f"🔆 Status: `{uc['status']}`\n"
+        f"🟢 On message: {uc['status_messages'].get('online','')}\n"
+        f"🌙 Busy message: {uc['status_messages'].get('busy','')}\n"
+        f"⚡ Always message: {uc['status_messages'].get('always','')}\n"
+        f"👥 GC reply only on mention: `{uc['gc_reply_only_on_mention']}`\n\n"
+        f"🎯 Specific users:\n{su_lines}"
     )
+
+
+_QUOTE_PAIRS = {'"': '"', "“": "”", "'": "'", "‘": "’"}
+
+
+def _is_quoted(line: str) -> bool:
+    return len(line) >= 2 and line[0] in _QUOTE_PAIRS and line[-1] == _QUOTE_PAIRS[line[0]]
+
+
+def _strip_quotes(line: str) -> str:
+    return line[1:-1].strip()
+
+
+def parse_bulk_messages(text: str) -> list:
+    """Lets someone bulk-add rotation messages in one go by pasting several
+    quoted lines, e.g.:
+        "Haahhaah"
+        "Abcd"
+        "Hejeh"
+    -> 3 separate messages. A single unquoted message (even multi-line) is
+    kept exactly as-is, so the old one-message-at-a-time workflow still
+    works unchanged."""
+    lines = [ln.strip() for ln in text.split("\n") if ln.strip()]
+    if lines and all(_is_quoted(ln) for ln in lines):
+        return [_strip_quotes(ln) for ln in lines]
+    return [text]
 
 
 # ---------------------------------------------------------------------------
@@ -303,7 +357,19 @@ async def send_specific_reply(owner_id, event, key):
     next_index = (last_index + 1) % len(messages)
     entry["last_index"] = next_index
     save_config()
-    await event.reply(messages[next_index])
+
+    text = messages[next_index]
+    if entry.get("tag_user"):
+        try:
+            sender = await event.get_sender()
+            name = (getattr(sender, "first_name", None) or getattr(sender, "username", None) or "there")
+            mention = f"[{name}](tg://user?id={sender.id})"
+            text = f"{mention} {text}"
+            await event.reply(text, parse_mode="md")
+            return
+        except Exception:
+            log.exception("Tagging failed for owner %s, key %s -- sending plain reply", owner_id, key)
+    await event.reply(text)
 
 
 def make_userbot_handler(owner_id: int):
@@ -334,7 +400,10 @@ def make_userbot_handler(owner_id: int):
             if mode == "dm" and event.is_private:
                 await event.reply(reply_text)
             elif mode == "gc" and event.is_group and client is not None:
-                if uc.get("gc_reply_only_on_mention", True):
+                # "always" status replies to every single group message, no
+                # mention/reply needed -- every other status respects the
+                # mention-only setting so the userbot doesn't spam the group
+                if status != "always" and uc.get("gc_reply_only_on_mention", True):
                     me = await client.get_me()
                     is_mention = event.mentioned
                     is_reply_to_me = False
@@ -380,10 +449,19 @@ async def start_cmd(event):
     if user_cfg(owner_id).get("session_string") and owner_id not in user_clients:
         await start_user_client_from_session(owner_id)
 
-    await event.respond(
-        "🔥 **Welcome!**\n\nYour personal Telegram auto-reply assistant 🤝",
-        buttons=welcome_menu(owner_id),
+    caption = (
+        f"{classy_title('Welcome')}\n\n"
+        "✨ Your personal Telegram auto-reply assistant ✨\n"
+        "Your own account. Your own rules. Always on."
     )
+    try:
+        if WELCOME_BANNER.exists():
+            await event.respond(file=str(WELCOME_BANNER), message=caption, buttons=welcome_menu(owner_id))
+        else:
+            await event.respond(caption, buttons=welcome_menu(owner_id))
+    except Exception:
+        log.exception("Failed to send welcome banner, falling back to text")
+        await event.respond(caption, buttons=welcome_menu(owner_id))
 
 
 async def begin_login_flow(event, owner_id: int):
@@ -454,8 +532,11 @@ async def text_router(event):
         su = uc["specific_users"].get(state["pending_specific_key"], {"messages": []})
         existing_count = len(su.get("messages", []))
         await event.respond(
-            f"Now send the messages for **{state['pending_specific_key']}**, "
-            f"ONE PER MESSAGE. Send `done` when finished "
+            f"Now send the messages for **{state['pending_specific_key']}**.\n\n"
+            f"Send ONE message to add it as a single reply, or paste several "
+            f"QUOTED lines at once to bulk-add them (up to 100+), e.g.:\n\n"
+            f'"Haahhaah"\n"Abcd"\n"Hejeh"\n\n'
+            f"...becomes 3 separate rotation messages. Send `done` when finished "
             f"({existing_count} already saved, no limit)."
         )
 
@@ -471,9 +552,13 @@ async def text_router(event):
         key = state["pending_specific_key"]
         uc = user_cfg(owner_id)
         entry = uc["specific_users"].setdefault(key, {"messages": [], "last_index": -1})
-        entry["messages"].append(text)
+        new_messages = parse_bulk_messages(text)
+        entry["messages"].extend(new_messages)
         save_config()
-        await event.respond(f"Added ({len(entry['messages'])} so far). Send more or `done`.")
+        await event.respond(
+            f"Added {len(new_messages)} message(s) (total {len(entry['messages'])} so far). "
+            f"Send more or `done`."
+        )
 
 
 async def do_send_code(event, phone):
@@ -620,12 +705,15 @@ async def callback_router(event):
 
     elif data.startswith("edit_su_"):
         key = data.split("edit_su_", 1)[1]
+        entry = uc["specific_users"].get(key, {})
+        tag_on = entry.get("tag_user", False)
         buttons = [
             [Button.inline("➕ Add more messages", f"addmsg_{key}".encode())],
+            [Button.inline(f"🏷️ Tag user when replying: {'ON ✅' if tag_on else 'OFF'}", f"toggletag_{key}".encode())],
             [Button.inline("🗑️ Remove this user", f"delsu_{key}".encode())],
             [Button.inline("⬅️ Back", b"manage_specific")],
         ]
-        count = len(uc["specific_users"].get(key, {}).get("messages", []))
+        count = len(entry.get("messages", []))
         await event.edit(f"**{key}** — {count} messages saved.", buttons=buttons)
 
     elif data.startswith("addmsg_"):
@@ -633,7 +721,28 @@ async def callback_router(event):
         state = get_state(owner_id)
         state["pending_specific_key"] = key
         state["step"] = "awaiting_specific_messages"
-        await event.respond(f"Send messages for **{key}**, one per message. Send `done` when finished.")
+        await event.respond(
+            f"Send messages for **{key}**.\n\n"
+            f"Send ONE message to add it as a single reply, or paste several "
+            f"QUOTED lines at once to bulk-add them (up to 100+), e.g.:\n\n"
+            f'"Haahhaah"\n"Abcd"\n"Hejeh"\n\n'
+            f"...becomes 3 separate rotation messages. Send `done` when finished."
+        )
+
+    elif data.startswith("toggletag_"):
+        key = data.split("toggletag_", 1)[1]
+        entry = uc["specific_users"].setdefault(key, {"messages": [], "last_index": -1})
+        entry["tag_user"] = not entry.get("tag_user", False)
+        save_config()
+        tag_on = entry["tag_user"]
+        buttons = [
+            [Button.inline("➕ Add more messages", f"addmsg_{key}".encode())],
+            [Button.inline(f"🏷️ Tag user when replying: {'ON ✅' if tag_on else 'OFF'}", f"toggletag_{key}".encode())],
+            [Button.inline("🗑️ Remove this user", f"delsu_{key}".encode())],
+            [Button.inline("⬅️ Back", b"manage_specific")],
+        ]
+        count = len(entry.get("messages", []))
+        await event.edit(f"**{key}** — {count} messages saved.", buttons=buttons)
 
     elif data.startswith("delsu_"):
         key = data.split("delsu_", 1)[1]
