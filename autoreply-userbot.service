@@ -1,0 +1,16 @@
+[Unit]
+Description=Telegram Auto-Reply Userbot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Edit these two paths to match where you cloned the repo on your VPS
+WorkingDirectory=/root/autoreply-userbot
+ExecStart=/usr/bin/python3 /root/autoreply-userbot/bot_control.py
+
+Restart=on-failure
+RestartSec=5
+User=root
+
+[Install]
+WantedBy=multi-user.target
