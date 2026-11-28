@@ -1,43 +1,46 @@
 """
-Telegram CONTROL BOT for the Auto-Reply Userbot
-------------------------------------------------
-This is a normal Telegram BOT (made via @BotFather) that you chat with to
-set everything up -- no file editing, no SSH commands after first deploy.
+Telegram CONTROL BOT for the Auto-Reply Userbot -- MULTI-USER version
+----------------------------------------------------------------------
+This is a normal Telegram BOT (made via @BotFather). ANY number of people can
+/start it, and EACH person logs in with THEIR OWN api_id, api_hash and phone
+number, getting their OWN independent userbot session with their OWN mode /
+status / specific-user settings. Nothing is shared between users except the
+control bot itself.
 
-What it does:
-    1. You /start it -> it asks for your phone number -> OTP code -> (if you
-       have 2FA) your password. This logs YOUR account in as a userbot
-       (Telethon session), fully through chat.
-    2. After login, it shows buttons:
+Per person, the flow is:
+    /start
+      -> "Send your API ID"          (from https://my.telegram.org)
+      -> "Send your API HASH"
+      -> "Send your phone number"    e.g. +91XXXXXXXXXX
+      -> "Enter the login code"      (Telegram sends it with spaces between
+                                       digits on purpose -- type it exactly
+                                       as shown, spaces and all, the bot
+                                       strips them automatically)
+      -> "Send your 2FA password"    (only if that account has 2FA on)
+    -> Logged in! Control panel shown:
          Mode:   Only DM / Only GC / Specific User
          Status: Off / Online / Busy
          Manage specific-user rotation messages (unlimited per user)
-    3. In the background, your logged-in account (the userbot) auto-replies
-       to incoming messages according to whatever you picked.
+
+Each logged-in account's userbot then auto-replies to ITS OWN incoming
+messages according to THAT person's settings only.
 
 First-time setup (before running):
-    1. Create a bot with @BotFather on Telegram, get its BOT TOKEN.
-    2. Get your own API_ID and API_HASH from https://my.telegram.org
-    3. Put BOT_TOKEN, API_ID, API_HASH into config.json (see config.example.json)
-       (you can leave owner_ids as [] -- the first person to /start the bot
-       becomes an owner automatically)
+    1. Create a bot with @BotFather, get its BOT TOKEN.
+    2. Put BOT_TOKEN into config.json (see config.example.json).
+       api_id/api_hash are NOT needed here anymore -- each user supplies
+       their own during /start.
+    3. Optionally set "main_owner_id" in config.json to your own numeric
+       Telegram ID (get it from @userinfobot) to unlock admin powers:
+           /ban <numeric_telegram_id>       -- blocks them from the control
+                                                bot AND stops their userbot
+           /unban <numeric_telegram_id>
+           /broadcast <message>              -- sends the message to every
+                                                registered user, AND to every
+                                                private chat any active
+                                                userbot has ever had
+           /listusers                        -- lists everyone registered
     4. python3 bot_control.py
-
-Only owners/admins can control it -- everyone else gets ignored. Anyone who
-/start's the bot becomes an owner; any owner can add/remove more with:
-    /addowner <numeric_telegram_id>
-    /removeowner <numeric_telegram_id>
-    /listowners
-(Get someone's numeric ID via @userinfobot.)
-
-There's also one fixed MAIN OWNER (set via main_owner_id in config.json) who
-alone can ban/unban anyone and broadcast messages:
-    /ban <numeric_telegram_id>       -- blocks them from the control bot AND
-                                         stops the userbot auto-replying to them
-    /unban <numeric_telegram_id>
-    /broadcast <message>              -- sends the message to every current
-                                         owner/admin, AND to every private
-                                         chat the userbot has ever had
 """
 
 import asyncio
@@ -61,13 +64,10 @@ log = logging.getLogger("control-bot")
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 
-DEFAULT_CONFIG = {
+DEFAULT_USER_SETTINGS = {
     "api_id": 0,
     "api_hash": "",
-    "bot_token": "",
-    "owner_ids": [],
-    "main_owner_id": 0,
-    "banned_ids": [],
+    "phone": "",
     "session_string": "",
     "mode": "dm",
     "status": "off",
@@ -79,22 +79,53 @@ DEFAULT_CONFIG = {
     "specific_users": {},
 }
 
+DEFAULT_CONFIG = {
+    "bot_token": "",
+    "main_owner_id": 0,
+    "banned_ids": [],
+    "users": {},  # keyed by str(telegram_user_id) -> DEFAULT_USER_SETTINGS-shaped dict
+}
+
 
 def load_config():
     if CONFIG_PATH.exists():
         with open(CONFIG_PATH, "r", encoding="utf-8") as f:
             data = json.load(f)
         merged = json.loads(json.dumps(DEFAULT_CONFIG))
-        merged.update(data)
-        # migrate old single "owner_id" field to the new "owner_ids" list
-        old_owner_id = data.get("owner_id")
-        if old_owner_id and old_owner_id not in merged["owner_ids"]:
-            merged["owner_ids"].append(old_owner_id)
-        merged.pop("owner_id", None)
+        merged.update({k: v for k, v in data.items() if k != "users"})
+        merged["users"] = data.get("users", {})
+
+        # --- migrate from the old single-account config shape, if present ---
+        if "session_string" in data and data.get("session_string"):
+            legacy_owner_ids = data.get("owner_ids") or (
+                [data["owner_id"]] if data.get("owner_id") else []
+            )
+            legacy_owner = str(legacy_owner_ids[0]) if legacy_owner_ids else "legacy"
+            if legacy_owner not in merged["users"]:
+                legacy_entry = json.loads(json.dumps(DEFAULT_USER_SETTINGS))
+                legacy_entry.update(
+                    {
+                        "api_id": data.get("api_id", 0),
+                        "api_hash": data.get("api_hash", ""),
+                        "session_string": data.get("session_string", ""),
+                        "mode": data.get("mode", "dm"),
+                        "status": data.get("status", "off"),
+                        "status_messages": data.get(
+                            "status_messages", DEFAULT_USER_SETTINGS["status_messages"]
+                        ),
+                        "gc_reply_only_on_mention": data.get(
+                            "gc_reply_only_on_mention", True
+                        ),
+                        "specific_users": data.get("specific_users", {}),
+                    }
+                )
+                merged["users"][legacy_owner] = legacy_entry
+                log.info("Migrated legacy single-account config to users['%s']", legacy_owner)
+
         return merged
     raise FileNotFoundError(
         "config.json not found. Copy config.example.json to config.json and "
-        "fill in api_id, api_hash and bot_token first."
+        "fill in bot_token first."
     )
 
 
@@ -103,24 +134,47 @@ def save_config():
         json.dump(cfg, f, indent=2, ensure_ascii=False)
 
 
+def user_cfg(owner_id: int) -> dict:
+    key = str(owner_id)
+    if key not in cfg["users"]:
+        cfg["users"][key] = json.loads(json.dumps(DEFAULT_USER_SETTINGS))
+    return cfg["users"][key]
+
+
 cfg = load_config()
 
-if not cfg["api_id"] or not cfg["api_hash"] or not cfg["bot_token"]:
-    raise SystemExit(
-        "Please fill api_id, api_hash and bot_token in config.json before running."
-    )
+if not cfg["bot_token"]:
+    raise SystemExit("Please fill bot_token in config.json before running.")
 
-control_client = TelegramClient("control_bot_session", cfg["api_id"], cfg["api_hash"])
-user_client: TelegramClient | None = None  # created after login
+# The CONTROL bot itself (the one logging in with bot_token) still needs
+# *some* api_id/api_hash pair to talk to Telegram's servers -- this is
+# separate from each user's OWN api_id/api_hash, which they type in during
+# /start and which is what their personal userbot actually uses. You can
+# set your own pair via "control_api_id"/"control_api_hash" in config.json;
+# otherwise this falls back to Telegram Desktop's long-public API
+# credentials, which are commonly used for bot-only logins like this one.
+CONTROL_API_ID = cfg.get("control_api_id") or 2040
+CONTROL_API_HASH = cfg.get("control_api_hash") or "b18441a1ff607e10a989891a5462e627"
+control_client = TelegramClient("control_bot_session", CONTROL_API_ID, CONTROL_API_HASH)
 
-# Per-chat conversation state for the owner (simple in-memory state machine)
-STATE = {
-    "step": "idle",       # idle | awaiting_phone | awaiting_code | awaiting_password
-                           # | awaiting_specific_key | awaiting_specific_messages
-    "phone": None,
-    "phone_code_hash": None,
-    "pending_specific_key": None,
-}
+user_clients: dict[int, TelegramClient] = {}  # owner_id -> their userbot client
+
+# Per-user conversation state during login / specific-user message entry
+STATES: dict[int, dict] = {}
+
+
+def get_state(owner_id: int) -> dict:
+    if owner_id not in STATES:
+        STATES[owner_id] = {
+            "step": "idle",
+            "api_id": None,
+            "api_hash": None,
+            "phone": None,
+            "phone_code_hash": None,
+            "pending_specific_key": None,
+            "temp_client": None,
+        }
+    return STATES[owner_id]
 
 
 # ---------------------------------------------------------------------------
@@ -132,22 +186,51 @@ def is_banned(sender_id: int) -> bool:
 
 
 def is_main_owner(sender_id: int) -> bool:
-    return cfg.get("main_owner_id") and sender_id == cfg["main_owner_id"]
+    return bool(cfg.get("main_owner_id")) and sender_id == cfg["main_owner_id"]
 
 
-def is_owner(sender_id: int) -> bool:
-    if is_banned(sender_id):
-        return False
-    if is_main_owner(sender_id):
-        return True
-    if not cfg["owner_ids"]:
-        return True  # no owners yet -- handled in /start
-    return sender_id in cfg["owner_ids"]
+OWNER_SUPPORT_URL = "https://t.me/darkwavenv"
 
 
-def main_menu():
-    mode = cfg["mode"]
-    status = cfg["status"]
+def welcome_menu(owner_id: int):
+    uc = user_cfg(owner_id)
+    logged_in = bool(uc.get("session_string"))
+    login_label = "⚙️ CONTROL PANEL ✨" if logged_in else "🔑 LOGIN ✨"
+    return [
+        [
+            Button.inline(login_label, b"menu_login"),
+            Button.inline("📊 STATUS ✨", b"menu_status"),
+        ],
+        [Button.inline("❓ HELP ✨", b"menu_help")],
+        [
+            Button.url("👑 OWNER ✨", OWNER_SUPPORT_URL),
+            Button.url("🛟 SUPPORT ✨", OWNER_SUPPORT_URL),
+        ],
+    ]
+
+
+HELP_TEXT = (
+    "**How this works**\n\n"
+    "1. Press **LOGIN** and follow the steps (your own API ID, API HASH, "
+    "phone number, login code, 2FA password if you have one) — this logs "
+    "in YOUR account as your own userbot.\n\n"
+    "2. Pick a **Mode**:\n"
+    "   • Only DM — auto-reply only in private chats\n"
+    "   • Only GC — auto-reply only in groups (when mentioned/replied to)\n"
+    "   • Specific user — a chosen person gets your rotation messages in "
+    "BOTH group chats and private DMs, one after another in a loop\n\n"
+    "3. Pick a **Status**: Off / Online / Busy — each with its own message, "
+    "used for the default DM/GC auto-reply (specific-user rotation always "
+    "works regardless of status).\n\n"
+    "Press **STATUS** any time to see your current settings, or "
+    "**CONTROL PANEL** to change them."
+)
+
+
+def main_menu(owner_id: int):
+    uc = user_cfg(owner_id)
+    mode = uc["mode"]
+    status = uc["status"]
 
     def mark(label, active):
         return f"✅ {label}" if active else label
@@ -166,31 +249,34 @@ def main_menu():
         [Button.inline("✏️ Edit Online/Busy messages", b"edit_messages")],
         [Button.inline("👤 Manage specific-user rotation", b"manage_specific")],
         [Button.inline("ℹ️ Show current settings", b"show_settings")],
-        [Button.inline("🚪 Logout userbot", b"logout")],
+        [Button.inline("🚪 Logout my userbot", b"logout")],
+        [Button.inline("⬅️ Back", b"back_welcome")],
     ]
 
 
-def settings_text():
-    su = cfg["specific_users"]
+def settings_text(owner_id: int):
+    uc = user_cfg(owner_id)
+    su = uc["specific_users"]
     su_lines = "\n".join(
         f"  • {k}: {len(v.get('messages', []))} messages" for k, v in su.items()
     ) or "  (none yet)"
     return (
-        "**Current settings**\n\n"
-        f"Mode: `{cfg['mode']}`\n"
-        f"Status: `{cfg['status']}`\n"
-        f"Online message: {cfg['status_messages'].get('online','')}\n"
-        f"Busy message: {cfg['status_messages'].get('busy','')}\n"
-        f"GC reply only on mention: `{cfg['gc_reply_only_on_mention']}`\n\n"
+        "**Your settings**\n\n"
+        f"Mode: `{uc['mode']}`\n"
+        f"Status: `{uc['status']}`\n"
+        f"Online message: {uc['status_messages'].get('online','')}\n"
+        f"Busy message: {uc['status_messages'].get('busy','')}\n"
+        f"GC reply only on mention: `{uc['gc_reply_only_on_mention']}`\n\n"
         f"Specific users:\n{su_lines}"
     )
 
 
 # ---------------------------------------------------------------------------
-# Userbot (the account that actually auto-replies)
+# Userbot (one per logged-in person) -- the account that actually auto-replies
 # ---------------------------------------------------------------------------
 
-async def resolve_specific_key(event):
+async def resolve_specific_key(owner_id, event):
+    uc = user_cfg(owner_id)
     sender = await event.get_sender()
     if sender is None:
         return None
@@ -198,17 +284,18 @@ async def resolve_specific_key(event):
     username = getattr(sender, "username", None)
     if username:
         candidates.add(username.lower())
-    user_id = getattr(sender, "id", None)
-    if user_id is not None:
-        candidates.add(str(user_id))
-    for key in cfg.get("specific_users", {}):
+    sid = getattr(sender, "id", None)
+    if sid is not None:
+        candidates.add(str(sid))
+    for key in uc["specific_users"]:
         if key.lower().lstrip("@") in candidates or key in candidates:
             return key
     return None
 
 
-async def send_specific_reply(event, key):
-    entry = cfg["specific_users"][key]
+async def send_specific_reply(owner_id, event, key):
+    uc = user_cfg(owner_id)
+    entry = uc["specific_users"][key]
     messages = entry.get("messages", [])
     if not messages:
         return
@@ -217,153 +304,189 @@ async def send_specific_reply(event, key):
     entry["last_index"] = next_index
     save_config()
     await event.reply(messages[next_index])
-    log.info("Specific-user reply -> %s : message #%d", key, next_index + 1)
 
 
-async def userbot_handler(event):
-    if event.out:
-        return
-    if event.sender_id is not None and is_banned(event.sender_id):
-        return  # banned -- userbot never replies to this person
-    try:
-        specific_key = await resolve_specific_key(event)
-        if specific_key is not None:
-            await send_specific_reply(event, specific_key)
+def make_userbot_handler(owner_id: int):
+    """Each logged-in user's client gets its own handler closure, so every
+    person's auto-reply uses ONLY their own settings."""
+
+    async def handler(event):
+        if event.out:
             return
-
-        mode = cfg.get("mode", "dm")
-        status = cfg.get("status", "off")
-        if status == "off":
+        if event.sender_id is not None and is_banned(event.sender_id):
             return
-        reply_text = cfg["status_messages"].get(status)
-        if not reply_text:
-            return
+        try:
+            specific_key = await resolve_specific_key(owner_id, event)
+            if specific_key is not None:
+                await send_specific_reply(owner_id, event, specific_key)
+                return
 
-        if mode == "dm" and event.is_private:
-            await event.reply(reply_text)
-        elif mode == "gc" and event.is_group:
-            if cfg.get("gc_reply_only_on_mention", True):
-                me = await user_client.get_me()
-                is_mention = event.mentioned
-                is_reply_to_me = False
-                if event.is_reply:
-                    replied = await event.get_reply_message()
-                    if replied and replied.sender_id == me.id:
-                        is_reply_to_me = True
-                if not (is_mention or is_reply_to_me):
-                    return
-            await event.reply(reply_text)
-    except Exception:
-        log.exception("Error in userbot auto-reply handler")
+            uc = user_cfg(owner_id)
+            mode = uc["mode"]
+            status = uc["status"]
+            if status == "off":
+                return
+            reply_text = uc["status_messages"].get(status)
+            if not reply_text:
+                return
+
+            client = user_clients.get(owner_id)
+            if mode == "dm" and event.is_private:
+                await event.reply(reply_text)
+            elif mode == "gc" and event.is_group and client is not None:
+                if uc.get("gc_reply_only_on_mention", True):
+                    me = await client.get_me()
+                    is_mention = event.mentioned
+                    is_reply_to_me = False
+                    if event.is_reply:
+                        replied = await event.get_reply_message()
+                        if replied and replied.sender_id == me.id:
+                            is_reply_to_me = True
+                    if not (is_mention or is_reply_to_me):
+                        return
+                await event.reply(reply_text)
+        except Exception:
+            log.exception("Error in userbot auto-reply handler for owner %s", owner_id)
+
+    return handler
 
 
-async def start_user_client():
-    global user_client
-    user_client = TelegramClient(
-        StringSession(cfg["session_string"]), cfg["api_id"], cfg["api_hash"]
-    )
-    await user_client.connect()
-    if not await user_client.is_user_authorized():
-        log.warning("Saved session is no longer authorized.")
+async def start_user_client_from_session(owner_id: int) -> bool:
+    """Reconnect a previously logged-in user's client on process startup."""
+    uc = user_cfg(owner_id)
+    if not uc.get("session_string") or not uc.get("api_id") or not uc.get("api_hash"):
         return False
-    user_client.add_event_handler(userbot_handler, events.NewMessage(incoming=True))
-    log.info("Userbot connected and listening.")
+    client = TelegramClient(StringSession(uc["session_string"]), uc["api_id"], uc["api_hash"])
+    await client.connect()
+    if not await client.is_user_authorized():
+        log.warning("Saved session for %s is no longer authorized.", owner_id)
+        return False
+    client.add_event_handler(make_userbot_handler(owner_id), events.NewMessage(incoming=True))
+    user_clients[owner_id] = client
+    log.info("Resumed userbot for owner %s", owner_id)
     return True
 
 
 # ---------------------------------------------------------------------------
-# Control bot: commands
+# Control bot: /start and the per-user login conversation
 # ---------------------------------------------------------------------------
 
 @control_client.on(events.NewMessage(pattern="/start"))
 async def start_cmd(event):
-    sender_id = event.sender_id
-    if is_banned(sender_id):
-        return  # banned -- silently ignore
-    if sender_id not in cfg["owner_ids"]:
-        cfg["owner_ids"].append(sender_id)
-        save_config()
-        log.info("New owner added via /start: %s", sender_id)
-
-    if cfg.get("session_string"):
-        if user_client is None:
-            await start_user_client()
-        await event.respond(
-            "Your userbot is already logged in. Here's the control panel:",
-            buttons=main_menu(),
-        )
+    owner_id = event.sender_id
+    if is_banned(owner_id):
         return
 
-    STATE["step"] = "awaiting_phone"
+    if user_cfg(owner_id).get("session_string") and owner_id not in user_clients:
+        await start_user_client_from_session(owner_id)
+
     await event.respond(
-        "👋 Let's log in your Telegram account as the userbot.\n\n"
-        "Send your phone number with country code, e.g. `+91XXXXXXXXXX`"
+        "🔥 **Welcome!**\n\nYour personal Telegram auto-reply assistant 🤝",
+        buttons=welcome_menu(owner_id),
+    )
+
+
+async def begin_login_flow(event, owner_id: int):
+    state = get_state(owner_id)
+    state["step"] = "awaiting_api_id"
+    await event.respond(
+        "👋 Let's set up YOUR OWN userbot (your own Telegram account will "
+        "auto-reply, using your own settings).\n\n"
+        "Step 1/3 — Get your API ID & API HASH from "
+        "https://my.telegram.org (log in -> API development tools -> "
+        "create an app).\n\n"
+        "Send your **API ID** (just the number):"
     )
 
 
 @control_client.on(events.NewMessage())
 async def text_router(event):
-    if event.message.text and event.message.text.startswith("/start"):
-        return  # handled above
-    if not is_owner(event.sender_id):
-        return
+    if event.message.text and event.message.text.startswith("/"):
+        return  # commands are handled by their own pattern handlers
     if not event.is_private:
         return
 
-    step = STATE["step"]
+    owner_id = event.sender_id
+    if is_banned(owner_id):
+        return
+
+    state = get_state(owner_id)
+    step = state["step"]
     text = (event.message.text or "").strip()
 
-    if step == "awaiting_phone":
-        # keep only digits and a leading +
+    if step == "awaiting_api_id":
+        if not text.isdigit():
+            await event.respond("That doesn't look like a number. Send just your API ID, digits only:")
+            return
+        state["api_id"] = int(text)
+        state["step"] = "awaiting_api_hash"
+        await event.respond("Step 2/3 — Send your **API HASH**:")
+
+    elif step == "awaiting_api_hash":
+        state["api_hash"] = text
+        state["step"] = "awaiting_phone"
+        await event.respond(
+            "Step 3/3 — Send your phone number with country code, e.g. `+91XXXXXXXXXX`"
+        )
+
+    elif step == "awaiting_phone":
         cleaned_phone = re.sub(r"[^\d+]", "", text)
         await do_send_code(event, cleaned_phone)
+
     elif step == "awaiting_code":
         # Telegram's own OTP message shows the code with spaces between
-        # digits (e.g. "4 2 7 4 8") to stop it being auto-read/forwarded.
-        # Strip everything except digits so it works whichever way it's pasted.
+        # digits (e.g. "4 2 7 4 8") to stop it being auto-read/forwarded by
+        # bots -- it also auto-invalidates a code typed WITHOUT spaces when
+        # sent straight to a bot. So: type it WITH spaces, exactly as shown.
         cleaned_code = re.sub(r"\D", "", text)
         if not cleaned_code:
-            await event.respond("That doesn't look like a code. Send just the digits Telegram sent you:")
+            await event.respond("That doesn't look like a code. Send just the digits Telegram sent you (spaces are fine):")
             return
         await do_sign_in_code(event, cleaned_code)
+
     elif step == "awaiting_password":
         await do_sign_in_password(event, text)  # password kept exactly as typed
+
     elif step == "awaiting_specific_key":
-        STATE["pending_specific_key"] = text.lstrip("@")
-        STATE["step"] = "awaiting_specific_messages"
-        su = cfg["specific_users"].get(STATE["pending_specific_key"], {"messages": []})
+        state["pending_specific_key"] = text.lstrip("@")
+        state["step"] = "awaiting_specific_messages"
+        uc = user_cfg(owner_id)
+        su = uc["specific_users"].get(state["pending_specific_key"], {"messages": []})
         existing_count = len(su.get("messages", []))
         await event.respond(
-            f"Now send the messages for **{STATE['pending_specific_key']}**, "
+            f"Now send the messages for **{state['pending_specific_key']}**, "
             f"ONE PER MESSAGE. Send `done` when finished "
             f"({existing_count} already saved, no limit)."
         )
+
     elif step == "awaiting_specific_messages":
         if text.lower() == "done":
-            STATE["step"] = "idle"
-            key = STATE["pending_specific_key"]
-            count = len(cfg["specific_users"].get(key, {}).get("messages", []))
-            await event.respond(
-                f"Saved {count} messages for **{key}**.", buttons=main_menu()
-            )
-            STATE["pending_specific_key"] = None
+            state["step"] = "idle"
+            key = state["pending_specific_key"]
+            uc = user_cfg(owner_id)
+            count = len(uc["specific_users"].get(key, {}).get("messages", []))
+            await event.respond(f"Saved {count} messages for **{key}**.", buttons=main_menu(owner_id))
+            state["pending_specific_key"] = None
             return
-        key = STATE["pending_specific_key"]
-        entry = cfg["specific_users"].setdefault(key, {"messages": [], "last_index": -1})
+        key = state["pending_specific_key"]
+        uc = user_cfg(owner_id)
+        entry = uc["specific_users"].setdefault(key, {"messages": [], "last_index": -1})
         entry["messages"].append(text)
         save_config()
         await event.respond(f"Added ({len(entry['messages'])} so far). Send more or `done`.")
 
 
 async def do_send_code(event, phone):
-    global user_client
+    owner_id = event.sender_id
+    state = get_state(owner_id)
     try:
-        user_client = TelegramClient(StringSession(), cfg["api_id"], cfg["api_hash"])
-        await user_client.connect()
-        sent = await user_client.send_code_request(phone)
-        STATE["phone"] = phone
-        STATE["phone_code_hash"] = sent.phone_code_hash
-        STATE["step"] = "awaiting_code"
+        temp_client = TelegramClient(StringSession(), state["api_id"], state["api_hash"])
+        await temp_client.connect()
+        sent = await temp_client.send_code_request(phone)
+        state["temp_client"] = temp_client
+        state["phone"] = phone
+        state["phone_code_hash"] = sent.phone_code_hash
+        state["step"] = "awaiting_code"
         await event.respond(
             "📩 Code sent! Check your Telegram app for the login code.\n\n"
             "⚠️ Type it with a SPACE between each digit (e.g. `1 2 3 4 5`), "
@@ -375,84 +498,124 @@ async def do_send_code(event, phone):
     except FloodWaitError as e:
         await event.respond(f"Telegram asked to wait {e.seconds}s before retrying. Try again later.")
     except Exception:
-        log.exception("send_code_request failed")
-        await event.respond("Something went wrong sending the code. Try /start again.")
+        log.exception("send_code_request failed for owner %s", owner_id)
+        await event.respond("Something went wrong sending the code. Check your API ID/HASH and try /start again.")
 
 
 async def do_sign_in_code(event, code):
+    owner_id = event.sender_id
+    state = get_state(owner_id)
+    temp_client = state["temp_client"]
     try:
-        await user_client.sign_in(
-            phone=STATE["phone"], code=code, phone_code_hash=STATE["phone_code_hash"]
-        )
+        await temp_client.sign_in(phone=state["phone"], code=code, phone_code_hash=state["phone_code_hash"])
         await finish_login(event)
     except SessionPasswordNeededError:
-        STATE["step"] = "awaiting_password"
+        state["step"] = "awaiting_password"
         await event.respond("🔒 Your account has 2FA enabled. Send your password:")
     except PhoneCodeInvalidError:
-        await event.respond("Wrong code, try again:")
+        await event.respond("Wrong code, try again (remember: with spaces between digits):")
     except Exception:
-        log.exception("sign_in with code failed")
+        log.exception("sign_in with code failed for owner %s", owner_id)
         await event.respond("Login failed. Try /start again.")
 
 
 async def do_sign_in_password(event, password):
+    owner_id = event.sender_id
+    state = get_state(owner_id)
     try:
-        await user_client.sign_in(password=password)
+        await state["temp_client"].sign_in(password=password)
         await finish_login(event)
     except Exception:
-        log.exception("sign_in with password failed")
+        log.exception("sign_in with password failed for owner %s", owner_id)
         await event.respond("Wrong password or login failed. Try again, or /start to restart.")
 
 
 async def finish_login(event):
-    session_string = user_client.session.save()
-    cfg["session_string"] = session_string
+    owner_id = event.sender_id
+    state = get_state(owner_id)
+    temp_client = state["temp_client"]
+
+    uc = user_cfg(owner_id)
+    uc["api_id"] = state["api_id"]
+    uc["api_hash"] = state["api_hash"]
+    uc["phone"] = state["phone"]
+    uc["session_string"] = temp_client.session.save()
     save_config()
-    user_client.add_event_handler(userbot_handler, events.NewMessage(incoming=True))
-    STATE["step"] = "idle"
-    me = await user_client.get_me()
+
+    temp_client.add_event_handler(make_userbot_handler(owner_id), events.NewMessage(incoming=True))
+    user_clients[owner_id] = temp_client
+
+    state["step"] = "idle"
+    state["temp_client"] = None
+
+    me = await temp_client.get_me()
     await event.respond(
-        f"✅ Logged in as **{me.first_name}**! Your userbot is now running.\n\n"
-        "Pick your settings below:",
-        buttons=main_menu(),
+        f"✅ Logged in as **{me.first_name}**! Your userbot is now running "
+        f"(only for YOUR account, with YOUR own settings).\n\nPick your settings below:",
+        buttons=main_menu(owner_id),
     )
 
 
 # ---------------------------------------------------------------------------
-# Control bot: button callbacks
+# Control bot: button callbacks (always act on the clicking user's OWN config)
 # ---------------------------------------------------------------------------
 
 @control_client.on(events.CallbackQuery())
 async def callback_router(event):
-    if not is_owner(event.sender_id):
+    owner_id = event.sender_id
+    if is_banned(owner_id):
         return
     data = event.data.decode()
+    uc = user_cfg(owner_id)
 
-    if data.startswith("mode_"):
-        cfg["mode"] = data.split("_", 1)[1]
+    if data == "menu_login":
+        if uc.get("session_string"):
+            if owner_id not in user_clients:
+                await start_user_client_from_session(owner_id)
+            await event.edit("Your control panel:", buttons=main_menu(owner_id))
+        else:
+            await begin_login_flow(event, owner_id)
+
+    elif data == "menu_status":
+        if uc.get("session_string"):
+            await event.respond(settings_text(owner_id), buttons=welcome_menu(owner_id))
+        else:
+            await event.respond(
+                "You're not logged in yet. Press **LOGIN** to set up your userbot.",
+                buttons=welcome_menu(owner_id),
+            )
+
+    elif data == "menu_help":
+        await event.respond(HELP_TEXT, buttons=welcome_menu(owner_id))
+
+    elif data == "back_welcome":
+        await event.edit("Main menu:", buttons=welcome_menu(owner_id))
+
+    elif data.startswith("mode_"):
+        uc["mode"] = data.split("_", 1)[1]
         save_config()
-        await event.edit(f"Mode set to **{cfg['mode']}**.", buttons=main_menu())
+        await event.edit(f"Mode set to **{uc['mode']}**.", buttons=main_menu(owner_id))
 
     elif data.startswith("status_"):
-        cfg["status"] = data.split("_", 1)[1]
+        uc["status"] = data.split("_", 1)[1]
         save_config()
-        await event.edit(f"Status set to **{cfg['status']}**.", buttons=main_menu())
+        await event.edit(f"Status set to **{uc['status']}**.", buttons=main_menu(owner_id))
 
     elif data == "edit_messages":
         await event.respond(
-            "To change the Online message, send:\n`/setonline your message here`\n\n"
-            "To change the Busy message, send:\n`/setbusy your message here`"
+            "To change your Online message, send:\n`/setonline your message here`\n\n"
+            "To change your Busy message, send:\n`/setbusy your message here`"
         )
 
     elif data == "manage_specific":
-        su = cfg["specific_users"]
+        su = uc["specific_users"]
         buttons = [[Button.inline(f"✏️ {k}", f"edit_su_{k}".encode())] for k in su]
         buttons.append([Button.inline("➕ Add new user", b"add_su")])
         buttons.append([Button.inline("⬅️ Back", b"back_main")])
-        await event.edit("Specific-user rotation list:", buttons=buttons)
+        await event.edit("Your specific-user rotation list:", buttons=buttons)
 
     elif data == "add_su":
-        STATE["step"] = "awaiting_specific_key"
+        get_state(owner_id)["step"] = "awaiting_specific_key"
         await event.respond("Send the username (without @) or numeric user ID of the person:")
 
     elif data.startswith("edit_su_"):
@@ -462,112 +625,68 @@ async def callback_router(event):
             [Button.inline("🗑️ Remove this user", f"delsu_{key}".encode())],
             [Button.inline("⬅️ Back", b"manage_specific")],
         ]
-        count = len(cfg["specific_users"].get(key, {}).get("messages", []))
+        count = len(uc["specific_users"].get(key, {}).get("messages", []))
         await event.edit(f"**{key}** — {count} messages saved.", buttons=buttons)
 
     elif data.startswith("addmsg_"):
         key = data.split("addmsg_", 1)[1]
-        STATE["step"] = "awaiting_specific_key"
-        # Pre-fill the key by simulating it was just typed
-        STATE["pending_specific_key"] = key
-        STATE["step"] = "awaiting_specific_messages"
+        state = get_state(owner_id)
+        state["pending_specific_key"] = key
+        state["step"] = "awaiting_specific_messages"
         await event.respond(f"Send messages for **{key}**, one per message. Send `done` when finished.")
 
     elif data.startswith("delsu_"):
         key = data.split("delsu_", 1)[1]
-        cfg["specific_users"].pop(key, None)
+        uc["specific_users"].pop(key, None)
         save_config()
-        await event.edit(f"Removed **{key}**.", buttons=main_menu())
+        await event.edit(f"Removed **{key}**.", buttons=main_menu(owner_id))
 
     elif data == "show_settings":
-        await event.respond(settings_text(), buttons=main_menu())
+        await event.respond(settings_text(owner_id), buttons=main_menu(owner_id))
 
     elif data == "logout":
-        if user_client is not None:
+        client = user_clients.pop(owner_id, None)
+        if client is not None:
             try:
-                await user_client.log_out()
+                await client.log_out()
             except Exception:
                 pass
-        cfg["session_string"] = ""
+        uc["session_string"] = ""
         save_config()
         await event.edit("Logged out. Send /start to log in again.")
 
     elif data == "back_main":
-        await event.edit("Control panel:", buttons=main_menu())
+        await event.edit("Control panel:", buttons=main_menu(owner_id))
 
 
 @control_client.on(events.NewMessage(pattern=r"/setonline (.+)"))
 async def set_online(event):
-    if not is_owner(event.sender_id):
+    if is_banned(event.sender_id):
         return
-    cfg["status_messages"]["online"] = event.pattern_match.group(1)
+    uc = user_cfg(event.sender_id)
+    uc["status_messages"]["online"] = event.pattern_match.group(1)
     save_config()
-    await event.respond("Online message updated.", buttons=main_menu())
+    await event.respond("Online message updated.", buttons=main_menu(event.sender_id))
 
 
 @control_client.on(events.NewMessage(pattern=r"/setbusy (.+)"))
 async def set_busy(event):
-    if not is_owner(event.sender_id):
+    if is_banned(event.sender_id):
         return
-    cfg["status_messages"]["busy"] = event.pattern_match.group(1)
+    uc = user_cfg(event.sender_id)
+    uc["status_messages"]["busy"] = event.pattern_match.group(1)
     save_config()
-    await event.respond("Busy message updated.", buttons=main_menu())
+    await event.respond("Busy message updated.", buttons=main_menu(event.sender_id))
 
 
-@control_client.on(events.NewMessage(pattern=r"/addowner (.+)"))
-async def add_owner(event):
-    if not is_owner(event.sender_id):
-        return
-    raw = event.pattern_match.group(1).strip()
-    try:
-        new_id = int(raw)
-    except ValueError:
-        await event.respond(
-            "Send the numeric Telegram user ID (not a username). "
-            "They can get it from @userinfobot."
-        )
-        return
-    if new_id in cfg["owner_ids"]:
-        await event.respond("That person is already an owner/admin.")
-        return
-    cfg["owner_ids"].append(new_id)
-    save_config()
-    await event.respond(f"✅ Added `{new_id}` as an owner/admin. They can now /start this bot too.")
-
-
-@control_client.on(events.NewMessage(pattern=r"/removeowner (.+)"))
-async def remove_owner(event):
-    if not is_owner(event.sender_id):
-        return
-    raw = event.pattern_match.group(1).strip()
-    try:
-        remove_id = int(raw)
-    except ValueError:
-        await event.respond("Send the numeric Telegram user ID to remove.")
-        return
-    if remove_id not in cfg["owner_ids"]:
-        await event.respond("That ID isn't an owner/admin.")
-        return
-    if len(cfg["owner_ids"]) == 1:
-        await event.respond("Can't remove the last remaining owner.")
-        return
-    cfg["owner_ids"].remove(remove_id)
-    save_config()
-    await event.respond(f"Removed `{remove_id}` from owners/admins.")
-
-
-@control_client.on(events.NewMessage(pattern="/listowners"))
-async def list_owners(event):
-    if not is_owner(event.sender_id):
-        return
-    ids = "\n".join(f"  • `{i}`" for i in cfg["owner_ids"]) or "  (none)"
-    await event.respond(f"Current owners/admins:\n{ids}")
-
+# ---------------------------------------------------------------------------
+# Main-owner-only admin commands
+# ---------------------------------------------------------------------------
 
 @control_client.on(events.NewMessage(pattern=r"/ban (.+)"))
 async def ban_user(event):
     if not is_main_owner(event.sender_id):
-        return  # only the main owner can ban
+        return
     raw = event.pattern_match.group(1).strip()
     try:
         target_id = int(raw)
@@ -579,12 +698,16 @@ async def ban_user(event):
         return
     if target_id not in cfg["banned_ids"]:
         cfg["banned_ids"].append(target_id)
-    if target_id in cfg["owner_ids"]:
-        cfg["owner_ids"].remove(target_id)
+    client = user_clients.pop(target_id, None)
+    if client is not None:
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
     save_config()
     await event.respond(
-        f"🚫 Banned `{target_id}` -- they can no longer use the control bot, "
-        f"and the userbot will stop auto-replying to them."
+        f"🚫 Banned `{target_id}` — they can no longer use the control bot, "
+        f"and their userbot (if any) has been stopped."
     )
 
 
@@ -603,7 +726,19 @@ async def unban_user(event):
         return
     cfg["banned_ids"].remove(target_id)
     save_config()
-    await event.respond(f"✅ Unbanned `{target_id}`.")
+    await event.respond(f"✅ Unbanned `{target_id}`. They can /start again.")
+
+
+@control_client.on(events.NewMessage(pattern="/listusers"))
+async def list_users(event):
+    if not is_main_owner(event.sender_id):
+        return
+    lines = []
+    for uid, uc in cfg["users"].items():
+        status = "logged in" if uc.get("session_string") else "not logged in"
+        banned = " (BANNED)" if int(uid) in cfg["banned_ids"] else ""
+        lines.append(f"  • `{uid}` — {status}{banned}")
+    await event.respond("Registered users:\n" + ("\n".join(lines) or "  (none)"))
 
 
 @control_client.on(events.NewMessage(pattern=r"/broadcast ([\s\S]+)"))
@@ -612,34 +747,34 @@ async def broadcast_message(event):
         return
     text = event.pattern_match.group(1)
 
-    sent_owners = 0
-    failed_owners = 0
-    for oid in list(cfg["owner_ids"]):
+    sent_users = 0
+    failed_users = 0
+    for uid in list(cfg["users"].keys()):
         try:
-            await control_client.send_message(oid, text)
-            sent_owners += 1
+            await control_client.send_message(int(uid), text)
+            sent_users += 1
         except Exception:
-            failed_owners += 1
+            failed_users += 1
 
     sent_dms = 0
     failed_dms = 0
-    if user_client is not None:
+    for client in list(user_clients.values()):
         try:
-            async for dialog in user_client.iter_dialogs():
+            async for dialog in client.iter_dialogs():
                 if not dialog.is_user:
                     continue
                 try:
-                    await user_client.send_message(dialog.id, text)
+                    await client.send_message(dialog.id, text)
                     sent_dms += 1
                     await asyncio.sleep(1)  # be gentle, avoid Telegram spam limits
                 except Exception:
                     failed_dms += 1
         except Exception:
-            log.exception("Broadcast over userbot DMs failed")
+            log.exception("Broadcast over one userbot's DMs failed")
 
     await event.respond(
         f"📢 Broadcast done.\n"
-        f"Owners/admins: {sent_owners} sent, {failed_owners} failed.\n"
+        f"Registered users: {sent_users} sent, {failed_users} failed.\n"
         f"Userbot DM contacts: {sent_dms} sent, {failed_dms} failed."
     )
 
@@ -648,16 +783,53 @@ async def broadcast_message(event):
 # Entry point
 # ---------------------------------------------------------------------------
 
-async def main():
+def install_loop_exception_handler(loop):
+    """Stop a single background task's exception (e.g. a network hiccup on
+    one user's userbot) from ever taking down the whole process."""
+
+    def handler(loop, context):
+        exc = context.get("exception")
+        log.error("Unhandled asyncio error (ignored, process keeps running): %s", context.get("message"), exc_info=exc)
+
+    loop.set_exception_handler(handler)
+
+
+async def run_once():
     await control_client.start(bot_token=cfg["bot_token"])
     log.info("Control bot is up.")
 
-    if cfg.get("session_string"):
-        ok = await start_user_client()
-        if not ok:
-            log.warning("Could not resume userbot session; owner will need to /start again to re-login.")
+    for uid_str in list(cfg["users"].keys()):
+        try:
+            await start_user_client_from_session(int(uid_str))
+        except Exception:
+            log.exception("Failed to resume userbot for %s (will stay logged out until they /start again)", uid_str)
 
     await control_client.run_until_disconnected()
+
+
+async def main():
+    """Outer safety net: if something unexpected still kills the control
+    bot's connection, log it and reconnect instead of exiting the process
+    (systemd's Restart=on-failure is the second safety net on top of this)."""
+    loop = asyncio.get_running_loop()
+    install_loop_exception_handler(loop)
+
+    backoff = 5
+    while True:
+        try:
+            await run_once()
+            break  # run_until_disconnected() returned normally -> clean shutdown
+        except KeyboardInterrupt:
+            raise
+        except Exception:
+            log.exception("Control bot crashed, restarting in %ss...", backoff)
+            try:
+                await control_client.disconnect()
+            except Exception:
+                pass
+            user_clients.clear()
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, 60)
 
 
 if __name__ == "__main__":

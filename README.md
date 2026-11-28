@@ -1,42 +1,33 @@
-# Telegram Auto-Reply Userbot (controlled via a Telegram Bot)
+# Telegram Auto-Reply Userbot — Multi-User (controlled via a Telegram Bot)
 
-A **control bot** (`bot_control.py`) that you chat with on Telegram to set
-everything up — login, mode, status, specific-user rotation — all through
-buttons and messages, no file editing after first deploy.
+One **control bot** (`bot_control.py`) that ANY number of people can chat
+with. Each person logs in with **their own** API ID, API HASH and phone
+number, and gets **their own independent userbot** with their own mode,
+status and specific-user rotation list. Nothing is shared between users
+except the control bot itself.
 
-Behind the scenes it logs your own account in as a **userbot** (Telethon)
-and makes it auto-reply based on whatever you picked in the control bot.
+## How it works (per person)
 
-## How it works
-
-1. You create a normal bot via **@BotFather** and get its token.
-2. You deploy this on your VPS and run it.
-3. You `/start` your bot on Telegram (from your phone/Telegram app) — it
-   becomes locked to you (first person to `/start` = owner).
-4. The bot asks for:
-   - Your phone number
-   - The login code Telegram sends you
-   - Your 2FA password (only if you have one set)
-5. Your account is now logged in as the userbot. The control bot shows
-   buttons:
+1. They `/start` your bot.
+2. It asks for their **API ID**, then their **API HASH** (from
+   https://my.telegram.org), then their **phone number**.
+3. It sends them a login code request and asks for the code — Telegram
+   shows the code with spaces between digits on purpose (e.g. `4 2 7 4 8`);
+   type it exactly like that, the bot strips the spaces automatically.
+4. If that account has 2FA, it asks for the password.
+5. They're logged in — their own userbot starts, and they get a control
+   panel with buttons:
    - **Mode**: Only DM / Only GC / Specific user
    - **Status**: Off / Online / Busy (each with its own message)
-   - **Manage specific-user rotation** — add a username/ID with up to
-     100 custom messages; every message that person sends gets the
-     **next** message in the list, looping back to the start.
+   - **Manage specific-user rotation** — add a username/ID with unlimited
+     custom messages; every message that person sends gets the **next**
+     message in the list, looping back to the start.
 
 ## 1. Create your control bot
 
-1. Open Telegram, message **@BotFather**
-2. `/newbot` -> follow prompts -> copy the **bot token**
+Message **@BotFather** on Telegram → `/newbot` → copy the **bot token**.
 
-## 2. Get your API ID & API HASH
-
-Go to https://my.telegram.org -> log in -> "API development tools" ->
-create an app -> copy **API ID** and **API Hash**. (These belong to your
-*personal* account, the one that will become the userbot.)
-
-## 3. VPS setup
+## 2. VPS setup
 
 ```bash
 git clone <your-github-repo-url> autoreply-userbot
@@ -47,23 +38,27 @@ source venv/bin/activate
 pip install -r requirements.txt
 
 cp config.example.json config.json
-nano config.json   # fill in api_id, api_hash, bot_token (leave owner_id as 0)
+nano config.json   # fill in bot_token
 ```
 
-## 4. Run it
+Optional: set `"main_owner_id"` in `config.json` to your own numeric
+Telegram ID (get it from **@userinfobot**) to unlock admin powers (see
+below). Leave it as `0` if you don't want that.
+
+## 3. Run it
 
 ```bash
 python3 bot_control.py
 ```
 
-Now go to Telegram, open your bot, send `/start`, and follow the prompts
-(phone number -> code -> password if needed). Once logged in you'll see
-the control panel with buttons.
+Anyone can now open your bot on Telegram, send `/start`, and follow the
+prompts — each person gets their own userbot, independent of everyone
+else's.
 
-## 5. Keep it running 24/7 (systemd)
+## 4. Keep it running 24/7 (systemd)
 
-Edit `autoreply-userbot.service` if your repo path isn't `/root/autoreply-userbot`,
-then:
+Edit `autoreply-userbot.service` if your repo path isn't
+`/root/autoreply-userbot`, then:
 
 ```bash
 sudo cp autoreply-userbot.service /etc/systemd/system/
@@ -71,37 +66,47 @@ sudo systemctl daemon-reload
 sudo systemctl enable autoreply-userbot
 sudo systemctl start autoreply-userbot
 
-# check logs
-sudo journalctl -u autoreply-userbot -f
+sudo journalctl -u autoreply-userbot -f   # check logs
 ```
 
-After this, run `bot_control.py` only through systemd — don't also run it
-manually in a terminal at the same time.
+Once it's under systemd, don't also run `bot_control.py` manually at the
+same time.
 
-## Editing the status messages
+## Editing your own status messages
 
-Inside the control bot chat, send:
+Inside the control bot chat (this affects only YOUR userbot):
 ```
 /setonline Your custom "I'm online" message
 /setbusy Your custom "I'm busy" message
 ```
 
-## Changing settings later
+## Admin commands (main owner only)
 
-Just chat with your bot again any time — press buttons to change mode,
-status, or manage the specific-user list. No restart needed; changes
-apply instantly.
+If you set `main_owner_id` in `config.json`, only that Telegram account can run:
+
+```
+/ban <numeric_telegram_id>       -- blocks them from the control bot AND
+                                     stops their userbot immediately
+/unban <numeric_telegram_id>
+/broadcast <message>              -- sends the message to every registered
+                                     user, AND to every private chat any
+                                     active userbot has ever had
+/listusers                        -- lists everyone registered and their
+                                     login status
+```
 
 ## Important notes / safety
 
-- `config.json` holds your **session_string** after login — this gives
-  **full access to your Telegram account**. Never commit it to GitHub
-  (already in `.gitignore`), never share it, and keep your VPS secure.
-- Only the locked-in owner (whoever ran `/start` first) can control the
-  bot or see the menu — everyone else is ignored.
-- This is a userbot (runs as your real account), but it only *replies* to
-  messages people send you — it never messages anyone first — which is
-  low-risk, but using a secondary Telegram account is always the safest
-  option.
-- To log out and link a different account, press **"Logout userbot"** in
-  the menu, then `/start` again.
+- Each user's `session_string` (stored inside `config.json`, per user)
+  gives **full access to that Telegram account**. Never commit
+  `config.json` to GitHub (already in `.gitignore`), never share it, and
+  keep your VPS secure.
+- This is a userbot (runs as each person's real account), but it only
+  *replies* to messages sent to them — it never messages anyone first —
+  which is low-risk, but using a secondary Telegram account is always the
+  safest option.
+- `/broadcast` sends messages through each active userbot to everyone
+  they've ever DMed — Telegram can flag accounts for mass-messaging, so
+  use this sparingly.
+- To log out and link a different account, press **"Logout my userbot"**
+  in the menu, then `/start` again.

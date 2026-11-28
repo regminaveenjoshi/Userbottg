@@ -1,19 +1,6 @@
 {
-  "api_id": 0,
-  "api_hash": "YOUR_API_HASH_HERE",
   "bot_token": "YOUR_BOTFATHER_TOKEN_HERE",
-  "owner_id": 0,
-  "session_string": "",
-
-  "mode": "dm",
-  "status": "off",
-
-  "status_messages": {
-    "online": "Hey! I'm online right now, will reply properly soon.",
-    "busy": "I'm busy at the moment, will get back to you later."
-  },
-
-  "gc_reply_only_on_mention": true,
-
-  "specific_users": {}
+  "main_owner_id": 7807828008,
+  "banned_ids": [],
+  "users": {}
 }
