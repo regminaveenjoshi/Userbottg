@@ -462,7 +462,6 @@ async def start_user_client_from_session(owner_id: int) -> bool:
 # Control bot: /start and the per-user login conversation
 # ---------------------------------------------------------------------------
 
-@control_client.on(events.NewMessage(pattern="/start"))
 async def send_panel(event, text: str, buttons, edit: bool = False):
     """Sends (or edits) a control-panel-style message with the branded
     banner image attached, so every main screen (welcome, control panel,
@@ -482,6 +481,7 @@ async def send_panel(event, text: str, buttons, edit: bool = False):
         await event.respond(text, buttons=buttons, parse_mode="md")
 
 
+@control_client.on(events.NewMessage(pattern="/start"))
 async def start_cmd(event):
     owner_id = event.sender_id
     if is_banned(owner_id):
