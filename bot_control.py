@@ -30,6 +30,7 @@ control it -- everyone else gets ignored.
 import asyncio
 import json
 import logging
+import re
 from pathlib import Path
 
 from telethon import TelegramClient, events, Button
@@ -279,11 +280,20 @@ async def text_router(event):
     text = (event.message.text or "").strip()
 
     if step == "awaiting_phone":
-        await do_send_code(event, text)
+        # keep only digits and a leading +
+        cleaned_phone = re.sub(r"[^\d+]", "", text)
+        await do_send_code(event, cleaned_phone)
     elif step == "awaiting_code":
-        await do_sign_in_code(event, text)
+        # Telegram's own OTP message shows the code with spaces between
+        # digits (e.g. "4 2 7 4 8") to stop it being auto-read/forwarded.
+        # Strip everything except digits so it works whichever way it's pasted.
+        cleaned_code = re.sub(r"\D", "", text)
+        if not cleaned_code:
+            await event.respond("That doesn't look like a code. Send just the digits Telegram sent you:")
+            return
+        await do_sign_in_code(event, cleaned_code)
     elif step == "awaiting_password":
-        await do_sign_in_password(event, text)
+        await do_sign_in_password(event, text)  # password kept exactly as typed
     elif step == "awaiting_specific_key":
         STATE["pending_specific_key"] = text.lstrip("@")
         STATE["step"] = "awaiting_specific_messages"
@@ -323,7 +333,12 @@ async def do_send_code(event, phone):
         STATE["phone"] = phone
         STATE["phone_code_hash"] = sent.phone_code_hash
         STATE["step"] = "awaiting_code"
-        await event.respond("📩 Code sent! Enter the login code Telegram sent you:")
+        await event.respond(
+            "📩 Code sent! Check your Telegram app for the login code.\n\n"
+            "⚠️ Type it with a SPACE between each digit (e.g. `1 2 3 4 5`), "
+            "not all together — Telegram auto-cancels codes sent as plain "
+            "digits to a bot. I'll handle the spacing automatically from here."
+        )
     except PhoneNumberInvalidError:
         await event.respond("That phone number looks invalid. Send it again, e.g. `+91XXXXXXXXXX`")
     except FloodWaitError as e:
