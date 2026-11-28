@@ -203,9 +203,31 @@ def is_main_owner(sender_id: int) -> bool:
 OWNER_SUPPORT_URL = "https://t.me/darkwavenv"
 DIVIDER = "✨━━━━━━━━━━━━━━━✨"
 
+# Telegram Premium custom emoji IDs (found via a "Premium Emoji ID" lookup
+# bot). These ONLY work inside normal message text/captions sent with
+# parse_mode="md" -- Telegram's Bot API has no way to put custom emoji, or
+# any custom colour, on an inline keyboard BUTTON itself (plain text only,
+# theme-controlled colour only -- that's a hard platform limit, not
+# something any bot can change).
+PREMIUM_EMOJI = {
+    "key": ("🗝", "5278573677900752088"),
+    "heart_gear": ("💞", "5267334530171169409"),
+    "chart": ("📊", "6093382540784046658"),
+    "crown": ("👑", "6228633783944355423"),
+    "circle": ("⚪", "5240072014806407027"),
+}
+
+
+def pe(name: str) -> str:
+    """Markdown for a premium custom emoji, with a normal-emoji fallback for
+    any client that can't render it. Only use this in message text sent
+    with parse_mode='md' -- never inside a Button label."""
+    fallback, doc_id = PREMIUM_EMOJI[name]
+    return f"[{fallback}](emoji/{doc_id})"
+
 
 def classy_title(text: str) -> str:
-    return f"{DIVIDER}\n👑 **{text.upper()}** 👑\n{DIVIDER}"
+    return f"{DIVIDER}\n{pe('crown')} **{text.upper()}** {pe('crown')}\n{DIVIDER}"
 
 
 def welcome_menu(owner_id: int):
@@ -230,21 +252,21 @@ HELP_TEXT = (
     "**1️⃣ Login**\n"
     "Press **LOGIN** and follow the steps (your own API ID, API HASH, "
     "phone number, login code, 2FA password if you have one) — this logs "
-    "in YOUR account as your own userbot.\n\n"
+    "in your account as your own userbot.\n\n"
     "**2️⃣ Mode**\n"
-    "   💬 Only DM — auto-reply only in private chats\n"
-    "   👥 Only GC — auto-reply only in groups (when mentioned/replied to)\n"
-    "   🎯 Specific user — a chosen person gets your rotation messages in "
-    "BOTH group chats and private DMs, one after another in a loop, and can "
+    "   💬 **Only DM** — auto-reply only in private chats\n"
+    "   👥 **Only GC** — auto-reply only in groups (when mentioned/replied to)\n"
+    "   🎯 **Specific user** — a chosen person gets your rotation messages in "
+    "both group chats and private DMs, one after another in a loop, and can "
     "optionally be @tagged in every reply\n\n"
     "**3️⃣ Status**\n"
-    "   ⭕ Off — auto-reply disabled\n"
-    "   🟢 On — your \"online\" message\n"
-    "   🌙 Busy — your \"busy\" message\n"
-    "   ⚡ Always — replies to EVERY message, every time, even in groups "
+    "   ⭕ **Off** — auto-reply disabled\n"
+    "   🟢 **On** — your \"online\" message\n"
+    "   🌙 **Busy** — your \"busy\" message\n"
+    "   ⚡ **Always** — replies to every message, every time, even in groups "
     "without being mentioned\n"
     "(specific-user rotation always works, regardless of status)\n\n"
-    "✨ Press **STATUS** any time to see your current settings, or "
+    "Press **STATUS** any time to see your current settings, or "
     "**CONTROL PANEL** to change them."
 )
 
@@ -441,6 +463,25 @@ async def start_user_client_from_session(owner_id: int) -> bool:
 # ---------------------------------------------------------------------------
 
 @control_client.on(events.NewMessage(pattern="/start"))
+async def send_panel(event, text: str, buttons, edit: bool = False):
+    """Sends (or edits) a control-panel-style message with the branded
+    banner image attached, so every main screen (welcome, control panel,
+    status, help) looks consistent. Editing an existing photo message just
+    updates its caption/buttons and keeps the photo -- only a brand-new
+    message needs the file attached again."""
+    try:
+        if edit:
+            await event.edit(text, buttons=buttons, parse_mode="md")
+            return
+        if WELCOME_BANNER.exists():
+            await event.respond(file=str(WELCOME_BANNER), message=text, buttons=buttons, parse_mode="md")
+        else:
+            await event.respond(text, buttons=buttons, parse_mode="md")
+    except Exception:
+        log.exception("send_panel failed, falling back to plain text")
+        await event.respond(text, buttons=buttons, parse_mode="md")
+
+
 async def start_cmd(event):
     owner_id = event.sender_id
     if is_banned(owner_id):
@@ -454,14 +495,7 @@ async def start_cmd(event):
         "✨ Your personal Telegram auto-reply assistant ✨\n"
         "Your own account. Your own rules. Always on."
     )
-    try:
-        if WELCOME_BANNER.exists():
-            await event.respond(file=str(WELCOME_BANNER), message=caption, buttons=welcome_menu(owner_id))
-        else:
-            await event.respond(caption, buttons=welcome_menu(owner_id))
-    except Exception:
-        log.exception("Failed to send welcome banner, falling back to text")
-        await event.respond(caption, buttons=welcome_menu(owner_id))
+    await send_panel(event, caption, welcome_menu(owner_id))
 
 
 async def begin_login_flow(event, owner_id: int):
@@ -634,10 +668,12 @@ async def finish_login(event):
     state["temp_client"] = None
 
     me = await temp_client.get_me()
-    await event.respond(
+    await send_panel(
+        event,
+        f"{classy_title('Logged In')}\n\n"
         f"✅ Logged in as **{me.first_name}**! Your userbot is now running "
         f"(only for YOUR account, with YOUR own settings).\n\nPick your settings below:",
-        buttons=main_menu(owner_id),
+        main_menu(owner_id),
     )
 
 
@@ -663,15 +699,16 @@ async def callback_router(event):
 
     elif data == "menu_status":
         if uc.get("session_string"):
-            await event.respond(settings_text(owner_id), buttons=welcome_menu(owner_id))
+            await send_panel(event, settings_text(owner_id), welcome_menu(owner_id))
         else:
-            await event.respond(
+            await send_panel(
+                event,
                 "You're not logged in yet. Press **LOGIN** to set up your userbot.",
-                buttons=welcome_menu(owner_id),
+                welcome_menu(owner_id),
             )
 
     elif data == "menu_help":
-        await event.respond(HELP_TEXT, buttons=welcome_menu(owner_id))
+        await send_panel(event, HELP_TEXT, welcome_menu(owner_id))
 
     elif data == "back_welcome":
         await event.edit("Main menu:", buttons=welcome_menu(owner_id))
@@ -751,7 +788,7 @@ async def callback_router(event):
         await event.edit(f"Removed **{key}**.", buttons=main_menu(owner_id))
 
     elif data == "show_settings":
-        await event.respond(settings_text(owner_id), buttons=main_menu(owner_id))
+        await send_panel(event, settings_text(owner_id), main_menu(owner_id))
 
     elif data == "logout":
         client = user_clients.pop(owner_id, None)
