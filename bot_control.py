@@ -11,7 +11,7 @@ What it does:
     2. After login, it shows buttons:
          Mode:   Only DM / Only GC / Specific User
          Status: Off / Online / Busy
-         Manage specific-user rotation messages (up to 100 per user)
+         Manage specific-user rotation messages (unlimited per user)
     3. In the background, your logged-in account (the userbot) auto-replies
        to incoming messages according to whatever you picked.
 
@@ -19,12 +19,25 @@ First-time setup (before running):
     1. Create a bot with @BotFather on Telegram, get its BOT TOKEN.
     2. Get your own API_ID and API_HASH from https://my.telegram.org
     3. Put BOT_TOKEN, API_ID, API_HASH into config.json (see config.example.json)
-       (you can leave owner_id as 0 -- the first person to /start the bot
-       becomes the locked-in owner automatically)
+       (you can leave owner_ids as [] -- the first person to /start the bot
+       becomes an owner automatically)
     4. python3 bot_control.py
 
-Only the owner (whoever /start's it first, or the owner_id you set) can
-control it -- everyone else gets ignored.
+Only owners/admins can control it -- everyone else gets ignored. Anyone who
+/start's the bot becomes an owner; any owner can add/remove more with:
+    /addowner <numeric_telegram_id>
+    /removeowner <numeric_telegram_id>
+    /listowners
+(Get someone's numeric ID via @userinfobot.)
+
+There's also one fixed MAIN OWNER (set via main_owner_id in config.json) who
+alone can ban/unban anyone and broadcast messages:
+    /ban <numeric_telegram_id>       -- blocks them from the control bot AND
+                                         stops the userbot auto-replying to them
+    /unban <numeric_telegram_id>
+    /broadcast <message>              -- sends the message to every current
+                                         owner/admin, AND to every private
+                                         chat the userbot has ever had
 """
 
 import asyncio
@@ -52,7 +65,9 @@ DEFAULT_CONFIG = {
     "api_id": 0,
     "api_hash": "",
     "bot_token": "",
-    "owner_id": 0,
+    "owner_ids": [],
+    "main_owner_id": 0,
+    "banned_ids": [],
     "session_string": "",
     "mode": "dm",
     "status": "off",
@@ -71,6 +86,11 @@ def load_config():
             data = json.load(f)
         merged = json.loads(json.dumps(DEFAULT_CONFIG))
         merged.update(data)
+        # migrate old single "owner_id" field to the new "owner_ids" list
+        old_owner_id = data.get("owner_id")
+        if old_owner_id and old_owner_id not in merged["owner_ids"]:
+            merged["owner_ids"].append(old_owner_id)
+        merged.pop("owner_id", None)
         return merged
     raise FileNotFoundError(
         "config.json not found. Copy config.example.json to config.json and "
@@ -107,10 +127,22 @@ STATE = {
 # Helpers
 # ---------------------------------------------------------------------------
 
+def is_banned(sender_id: int) -> bool:
+    return sender_id in cfg.get("banned_ids", [])
+
+
+def is_main_owner(sender_id: int) -> bool:
+    return cfg.get("main_owner_id") and sender_id == cfg["main_owner_id"]
+
+
 def is_owner(sender_id: int) -> bool:
-    if cfg["owner_id"] == 0:
-        return True  # not locked yet -- handled in /start
-    return sender_id == cfg["owner_id"]
+    if is_banned(sender_id):
+        return False
+    if is_main_owner(sender_id):
+        return True
+    if not cfg["owner_ids"]:
+        return True  # no owners yet -- handled in /start
+    return sender_id in cfg["owner_ids"]
 
 
 def main_menu():
@@ -191,6 +223,8 @@ async def send_specific_reply(event, key):
 async def userbot_handler(event):
     if event.out:
         return
+    if event.sender_id is not None and is_banned(event.sender_id):
+        return  # banned -- userbot never replies to this person
     try:
         specific_key = await resolve_specific_key(event)
         if specific_key is not None:
@@ -244,12 +278,12 @@ async def start_user_client():
 @control_client.on(events.NewMessage(pattern="/start"))
 async def start_cmd(event):
     sender_id = event.sender_id
-    if cfg["owner_id"] == 0:
-        cfg["owner_id"] = sender_id
+    if is_banned(sender_id):
+        return  # banned -- silently ignore
+    if sender_id not in cfg["owner_ids"]:
+        cfg["owner_ids"].append(sender_id)
         save_config()
-        log.info("Owner locked to %s", sender_id)
-    elif not is_owner(sender_id):
-        return  # silently ignore strangers
+        log.info("New owner added via /start: %s", sender_id)
 
     if cfg.get("session_string"):
         if user_client is None:
@@ -301,8 +335,8 @@ async def text_router(event):
         existing_count = len(su.get("messages", []))
         await event.respond(
             f"Now send the messages for **{STATE['pending_specific_key']}**, "
-            f"ONE PER MESSAGE. Send `done` when finished (max 100 total, "
-            f"{existing_count} already saved)."
+            f"ONE PER MESSAGE. Send `done` when finished "
+            f"({existing_count} already saved, no limit)."
         )
     elif step == "awaiting_specific_messages":
         if text.lower() == "done":
@@ -316,12 +350,9 @@ async def text_router(event):
             return
         key = STATE["pending_specific_key"]
         entry = cfg["specific_users"].setdefault(key, {"messages": [], "last_index": -1})
-        if len(entry["messages"]) >= 100:
-            await event.respond("Limit of 100 messages reached. Send `done` to finish.")
-            return
         entry["messages"].append(text)
         save_config()
-        await event.respond(f"Added ({len(entry['messages'])}/100). Send more or `done`.")
+        await event.respond(f"Added ({len(entry['messages'])} so far). Send more or `done`.")
 
 
 async def do_send_code(event, phone):
@@ -481,6 +512,136 @@ async def set_busy(event):
     cfg["status_messages"]["busy"] = event.pattern_match.group(1)
     save_config()
     await event.respond("Busy message updated.", buttons=main_menu())
+
+
+@control_client.on(events.NewMessage(pattern=r"/addowner (.+)"))
+async def add_owner(event):
+    if not is_owner(event.sender_id):
+        return
+    raw = event.pattern_match.group(1).strip()
+    try:
+        new_id = int(raw)
+    except ValueError:
+        await event.respond(
+            "Send the numeric Telegram user ID (not a username). "
+            "They can get it from @userinfobot."
+        )
+        return
+    if new_id in cfg["owner_ids"]:
+        await event.respond("That person is already an owner/admin.")
+        return
+    cfg["owner_ids"].append(new_id)
+    save_config()
+    await event.respond(f"✅ Added `{new_id}` as an owner/admin. They can now /start this bot too.")
+
+
+@control_client.on(events.NewMessage(pattern=r"/removeowner (.+)"))
+async def remove_owner(event):
+    if not is_owner(event.sender_id):
+        return
+    raw = event.pattern_match.group(1).strip()
+    try:
+        remove_id = int(raw)
+    except ValueError:
+        await event.respond("Send the numeric Telegram user ID to remove.")
+        return
+    if remove_id not in cfg["owner_ids"]:
+        await event.respond("That ID isn't an owner/admin.")
+        return
+    if len(cfg["owner_ids"]) == 1:
+        await event.respond("Can't remove the last remaining owner.")
+        return
+    cfg["owner_ids"].remove(remove_id)
+    save_config()
+    await event.respond(f"Removed `{remove_id}` from owners/admins.")
+
+
+@control_client.on(events.NewMessage(pattern="/listowners"))
+async def list_owners(event):
+    if not is_owner(event.sender_id):
+        return
+    ids = "\n".join(f"  • `{i}`" for i in cfg["owner_ids"]) or "  (none)"
+    await event.respond(f"Current owners/admins:\n{ids}")
+
+
+@control_client.on(events.NewMessage(pattern=r"/ban (.+)"))
+async def ban_user(event):
+    if not is_main_owner(event.sender_id):
+        return  # only the main owner can ban
+    raw = event.pattern_match.group(1).strip()
+    try:
+        target_id = int(raw)
+    except ValueError:
+        await event.respond("Send the numeric Telegram user ID to ban.")
+        return
+    if is_main_owner(target_id):
+        await event.respond("Can't ban the main owner.")
+        return
+    if target_id not in cfg["banned_ids"]:
+        cfg["banned_ids"].append(target_id)
+    if target_id in cfg["owner_ids"]:
+        cfg["owner_ids"].remove(target_id)
+    save_config()
+    await event.respond(
+        f"🚫 Banned `{target_id}` -- they can no longer use the control bot, "
+        f"and the userbot will stop auto-replying to them."
+    )
+
+
+@control_client.on(events.NewMessage(pattern=r"/unban (.+)"))
+async def unban_user(event):
+    if not is_main_owner(event.sender_id):
+        return
+    raw = event.pattern_match.group(1).strip()
+    try:
+        target_id = int(raw)
+    except ValueError:
+        await event.respond("Send the numeric Telegram user ID to unban.")
+        return
+    if target_id not in cfg["banned_ids"]:
+        await event.respond("That ID isn't banned.")
+        return
+    cfg["banned_ids"].remove(target_id)
+    save_config()
+    await event.respond(f"✅ Unbanned `{target_id}`.")
+
+
+@control_client.on(events.NewMessage(pattern=r"/broadcast ([\s\S]+)"))
+async def broadcast_message(event):
+    if not is_main_owner(event.sender_id):
+        return
+    text = event.pattern_match.group(1)
+
+    sent_owners = 0
+    failed_owners = 0
+    for oid in list(cfg["owner_ids"]):
+        try:
+            await control_client.send_message(oid, text)
+            sent_owners += 1
+        except Exception:
+            failed_owners += 1
+
+    sent_dms = 0
+    failed_dms = 0
+    if user_client is not None:
+        try:
+            async for dialog in user_client.iter_dialogs():
+                if not dialog.is_user:
+                    continue
+                try:
+                    await user_client.send_message(dialog.id, text)
+                    sent_dms += 1
+                    await asyncio.sleep(1)  # be gentle, avoid Telegram spam limits
+                except Exception:
+                    failed_dms += 1
+        except Exception:
+            log.exception("Broadcast over userbot DMs failed")
+
+    await event.respond(
+        f"📢 Broadcast done.\n"
+        f"Owners/admins: {sent_owners} sent, {failed_owners} failed.\n"
+        f"Userbot DM contacts: {sent_dms} sent, {failed_dms} failed."
+    )
 
 
 # ---------------------------------------------------------------------------
