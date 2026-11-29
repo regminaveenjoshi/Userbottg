@@ -50,13 +50,24 @@ import re
 from pathlib import Path
 
 from telethon import TelegramClient, events, Button
+from telethon.extensions import markdown as tl_markdown
 from telethon.sessions import StringSession
+from telethon.tl.types import MessageEntityCustomEmoji
 from telethon.errors import (
     SessionPasswordNeededError,
     PhoneCodeInvalidError,
     PhoneNumberInvalidError,
     FloodWaitError,
 )
+
+# Telethon's surrogate-pair helpers moved around across versions -- try both
+# known locations so this never hard-crashes the whole bot at import time.
+try:
+    from telethon import helpers as _tl_helpers
+    _add_surrogate = _tl_helpers.add_surrogate
+    _del_surrogate = _tl_helpers.del_surrogate
+except AttributeError:
+    from telethon.utils import add_surrogate as _add_surrogate, del_surrogate as _del_surrogate
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 log = logging.getLogger("control-bot")
@@ -204,11 +215,12 @@ OWNER_SUPPORT_URL = "https://t.me/darkwavenv"
 DIVIDER = "✨━━━━━━━━━━━━━━━✨"
 
 # Telegram Premium custom emoji IDs (found via a "Premium Emoji ID" lookup
-# bot). These ONLY work inside normal message text/captions sent with
-# parse_mode="md" -- Telegram's Bot API has no way to put custom emoji, or
-# any custom colour, on an inline keyboard BUTTON itself (plain text only,
-# theme-controlled colour only -- that's a hard platform limit, not
-# something any bot can change).
+# bot). These ONLY render inside normal message text/captions -- sending
+# them needs a real MessageEntityCustomEmoji entity (built below in
+# render_with_emojis), not plain markdown. Telegram's Bot API has no way to
+# put custom emoji, or any custom colour, on an inline keyboard BUTTON
+# itself (plain text only, theme-controlled colour only -- that's a hard
+# platform limit, not something any bot can change).
 PREMIUM_EMOJI = {
     "key": ("🗝", "5278573677900752088"),
     "heart_gear": ("💞", "5267334530171169409"),
@@ -217,13 +229,54 @@ PREMIUM_EMOJI = {
     "circle": ("⚪", "5240072014806407027"),
 }
 
+_EMOJI_TOKEN_RE = re.compile(r"⟦(\w+)⟧")
+
 
 def pe(name: str) -> str:
-    """Markdown for a premium custom emoji, with a normal-emoji fallback for
-    any client that can't render it. Only use this in message text sent
-    with parse_mode='md' -- never inside a Button label."""
-    fallback, doc_id = PREMIUM_EMOJI[name]
-    return f"[{fallback}](emoji/{doc_id})"
+    """Drops a placeholder token for a premium emoji into markdown text.
+    Must be rendered via render_with_emojis() before sending -- never use
+    this inside a Button label (buttons can't carry custom emoji at all)."""
+    return f"⟦{name}⟧"
+
+
+def render_with_emojis(md_text: str):
+    """Parses **bold**/_italic_/etc markdown AND our ⟦name⟧ premium-emoji
+    tokens into plain text + real Telegram message entities, correctly
+    handling UTF-16 offsets (emoji are outside the Basic Multilingual Plane
+    and take 2 UTF-16 units each, unlike most letters). Never raises -- on
+    any unexpected error it falls back to plain text with normal fallback
+    emoji so a rendering bug can never crash a reply."""
+    try:
+        plain, entities = tl_markdown.parse(md_text)
+        entities = list(entities)
+        surrogate = _add_surrogate(plain)
+
+        while True:
+            m = _EMOJI_TOKEN_RE.search(surrogate)
+            if not m:
+                break
+            name = m.group(1)
+            start, end = m.start(), m.end()
+            fallback, doc_id = PREMIUM_EMOJI[name]
+            fb_surrogate = _add_surrogate(fallback)
+            fb_len = len(fb_surrogate)
+            delta = fb_len - (end - start)
+
+            for e in entities:
+                if e.offset >= end:
+                    e.offset += delta
+                elif e.offset + e.length > start:
+                    e.length += delta  # token sits inside another entity's span
+
+            entities.append(MessageEntityCustomEmoji(offset=start, length=fb_len, document_id=int(doc_id)))
+            surrogate = surrogate[:start] + fb_surrogate + surrogate[end:]
+
+        return _del_surrogate(surrogate), entities
+    except Exception:
+        log.exception("render_with_emojis failed, falling back to plain markdown-stripped text")
+        simple = _EMOJI_TOKEN_RE.sub(lambda m: PREMIUM_EMOJI[m.group(1)][0], md_text)
+        simple = simple.replace("**", "")
+        return simple, []
 
 
 def classy_title(text: str) -> str:
@@ -467,18 +520,20 @@ async def send_panel(event, text: str, buttons, edit: bool = False):
     banner image attached, so every main screen (welcome, control panel,
     status, help) looks consistent. Editing an existing photo message just
     updates its caption/buttons and keeps the photo -- only a brand-new
-    message needs the file attached again."""
+    message needs the file attached again. Renders real premium-emoji
+    entities (not just markdown) so they actually show as custom emoji."""
+    plain, entities = render_with_emojis(text)
     try:
         if edit:
-            await event.edit(text, buttons=buttons, parse_mode="md")
+            await event.edit(plain, buttons=buttons, formatting_entities=entities)
             return
         if WELCOME_BANNER.exists():
-            await event.respond(file=str(WELCOME_BANNER), message=text, buttons=buttons, parse_mode="md")
+            await event.respond(file=str(WELCOME_BANNER), message=plain, buttons=buttons, formatting_entities=entities)
         else:
-            await event.respond(text, buttons=buttons, parse_mode="md")
+            await event.respond(plain, buttons=buttons, formatting_entities=entities)
     except Exception:
         log.exception("send_panel failed, falling back to plain text")
-        await event.respond(text, buttons=buttons, parse_mode="md")
+        await event.respond(plain, buttons=buttons, formatting_entities=entities)
 
 
 @control_client.on(events.NewMessage(pattern="/start"))
